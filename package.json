@@ -4,9 +4,36 @@
   "description": "MCP server providing interactive PTY sessions for Claude Code",
   "type": "module",
   "main": "server.js",
+  "bin": {
+    "pty-mcp": "./server.js"
+  },
   "scripts": {
     "start": "node server.js"
   },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "pty",
+    "pseudo-terminal",
+    "terminal",
+    "claude",
+    "claude-code",
+    "ai-tools"
+  ],
+  "author": "",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": ""
+  },
+  "bugs": {
+    "url": ""
+  },
+  "homepage": "",
+  "files": [
+    "server.js",
+    "README.md"
+  ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
     "node-pty": "^1.0.0"

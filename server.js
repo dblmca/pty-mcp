@@ -18,31 +18,55 @@ import { randomBytes } from 'crypto';
 import { existsSync } from 'fs';
 import { resolve } from 'path';
 
-// Configuration
-const MAX_SESSIONS = 10;
-const SESSION_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
-const MAX_BUFFER_SIZE = 1024 * 1024; // 1MB max buffer per session
-const MAX_INPUT_SIZE = 1024 * 1024; // 1MB max input per write
-const DEFAULT_COLS = 120;
-const DEFAULT_ROWS = 30;
+// Configuration - can be overridden via environment variables
+const MAX_SESSIONS = parseInt(process.env.PTY_MAX_SESSIONS, 10) || 10;
+const SESSION_TIMEOUT_MS = parseInt(process.env.PTY_SESSION_TIMEOUT_MS, 10) || 30 * 60 * 1000; // 30 minutes
+const MAX_BUFFER_SIZE = parseInt(process.env.PTY_MAX_BUFFER_SIZE, 10) || 1024 * 1024; // 1MB max buffer per session
+const MAX_INPUT_SIZE = parseInt(process.env.PTY_MAX_INPUT_SIZE, 10) || 1024 * 1024; // 1MB max input per write
+const DEFAULT_COLS = parseInt(process.env.PTY_DEFAULT_COLS, 10) || 120;
+const DEFAULT_ROWS = parseInt(process.env.PTY_DEFAULT_ROWS, 10) || 30;
+
+// Terminal size limits
+const MAX_COLS = 500;
+const MAX_ROWS = 200;
+
+// Read timeout limits
+const DEFAULT_READ_TIMEOUT_MS = 100;
+const MAX_READ_TIMEOUT_MS = 5000;
+
+// Cleanup interval
+const CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+
+// Argument limits
+const MAX_ARG_LENGTH = 10000;
+const MAX_ENV_VALUE_LENGTH = 10000;
 
 // Validate configuration
 if (MAX_SESSIONS <= 0) throw new Error('MAX_SESSIONS must be positive');
 if (SESSION_TIMEOUT_MS <= 0) throw new Error('SESSION_TIMEOUT_MS must be positive');
+if (MAX_BUFFER_SIZE <= 0) throw new Error('MAX_BUFFER_SIZE must be positive');
+if (MAX_INPUT_SIZE <= 0) throw new Error('MAX_INPUT_SIZE must be positive');
 
 // Session storage
 const sessions = new Map();
 
 /**
- * Generate a unique session ID (16 bytes for better security)
+ * Generate a cryptographically secure unique session ID.
+ * Uses 16 bytes of randomness for collision resistance.
+ * @returns {string} 32-character hex string session ID
  */
 function generateSessionId() {
   return randomBytes(16).toString('hex');
 }
 
 /**
- * Validate and sanitize a command path
- * Only allows executables that exist and have reasonable paths
+ * Validate and sanitize a command path.
+ * Blocks shell metacharacters and option injection attempts.
+ * Only allows executables in standard system paths or simple command names.
+ *
+ * @param {string|null|undefined} command - The command to validate
+ * @returns {string|null} The validated command, or null if empty/invalid type
+ * @throws {Error} If command contains invalid characters or is in a disallowed path
  */
 function sanitizeCommand(command) {
   if (!command || typeof command !== 'string') {
@@ -81,7 +105,12 @@ function sanitizeCommand(command) {
 }
 
 /**
- * Sanitize command arguments
+ * Validate and sanitize command arguments.
+ * Ensures all arguments are strings within length limits.
+ *
+ * @param {Array<string>|null|undefined} args - Array of command arguments
+ * @returns {Array<string>} Validated array of arguments (empty array if input is falsy)
+ * @throws {Error} If args is not an array, or any argument is not a string or too long
  */
 function sanitizeArgs(args) {
   if (!args) return [];
@@ -94,16 +123,20 @@ function sanitizeArgs(args) {
       throw new Error(`Argument ${i} must be a string`);
     }
     // Limit individual argument length
-    if (arg.length > 10000) {
-      throw new Error(`Argument ${i} too long`);
+    if (arg.length > MAX_ARG_LENGTH) {
+      throw new Error(`Argument ${i} too long (max ${MAX_ARG_LENGTH} characters)`);
     }
     return arg;
   });
 }
 
 /**
- * Sanitize environment variables
- * Only allows alphanumeric keys with underscores/dots/dashes
+ * Sanitize environment variables.
+ * Filters to only valid key names (alphanumeric with underscores/dots/dashes)
+ * and string values within length limits. Invalid entries are silently skipped.
+ *
+ * @param {Object<string, string>|null|undefined} env - Environment variables to sanitize
+ * @returns {Object<string, string>} Sanitized environment variables (empty object if input is falsy)
  */
 function sanitizeEnv(env) {
   if (!env || typeof env !== 'object') return {};
@@ -119,7 +152,7 @@ function sanitizeEnv(env) {
       continue;
     }
     // Limit value length
-    if (value.length > 10000) {
+    if (value.length > MAX_ENV_VALUE_LENGTH) {
       continue;
     }
     sanitized[key] = value;
@@ -128,7 +161,12 @@ function sanitizeEnv(env) {
 }
 
 /**
- * Sanitize working directory path
+ * Validate and sanitize working directory path.
+ * Resolves to absolute path and verifies the directory exists.
+ *
+ * @param {string|null|undefined} cwd - Working directory path to validate
+ * @returns {string} Resolved absolute path (defaults to process.cwd() if input is falsy)
+ * @throws {Error} If directory does not exist
  */
 function sanitizeCwd(cwd) {
   if (!cwd || typeof cwd !== 'string') {
@@ -147,7 +185,20 @@ function sanitizeCwd(cwd) {
 }
 
 /**
- * Process escape sequences in input with validation
+ * Process escape sequences in input with validation.
+ * Converts backslash-escaped sequences to their actual characters.
+ *
+ * Supported sequences:
+ * - \\r -> carriage return
+ * - \\n -> newline
+ * - \\t -> tab
+ * - \\\\ -> literal backslash
+ * - \\xHH -> hex byte (00-FF)
+ * - \\uHHHH -> unicode codepoint (0000-FFFF)
+ *
+ * @param {string} input - The input string with escape sequences
+ * @returns {string} The processed string with escape sequences converted
+ * @throws {Error} If input is not a string or exceeds MAX_INPUT_SIZE
  */
 function processEscapeSequences(input) {
   if (typeof input !== 'string') {
@@ -158,11 +209,15 @@ function processEscapeSequences(input) {
     throw new Error('Input too large');
   }
 
+  // Use a placeholder for literal backslashes to avoid processing order issues
+  // Process \\\\ FIRST so that \\r doesn't become \<CR> when user wanted \\r
+  const BACKSLASH_PLACEHOLDER = '\x00BACKSLASH_PLACEHOLDER\x00';
+
   let processed = input;
+  processed = processed.replace(/\\\\/g, BACKSLASH_PLACEHOLDER);
   processed = processed.replace(/\\r/g, '\r');
   processed = processed.replace(/\\n/g, '\n');
   processed = processed.replace(/\\t/g, '\t');
-  processed = processed.replace(/\\\\/g, '\\');
 
   // Safe hex processing with validation
   processed = processed.replace(/\\x([0-9a-fA-F]{2})/g, (match, hex) => {
@@ -182,11 +237,25 @@ function processEscapeSequences(input) {
     return String.fromCharCode(code);
   });
 
+  // Restore literal backslashes
+  processed = processed.replace(new RegExp(BACKSLASH_PLACEHOLDER, 'g'), '\\');
+
   return processed;
 }
 
 /**
- * Create a new PTY session
+ * Create a new PTY session with the specified command and options.
+ * Spawns a pseudo-terminal process and sets up output buffering and exit handling.
+ *
+ * @param {string|null} command - Command to run (defaults to user's shell if null)
+ * @param {Array<string>|null} args - Command arguments
+ * @param {Object} options - Session options
+ * @param {string} [options.cwd] - Working directory
+ * @param {number} [options.cols] - Terminal columns (default: DEFAULT_COLS, max: MAX_COLS)
+ * @param {number} [options.rows] - Terminal rows (default: DEFAULT_ROWS, max: MAX_ROWS)
+ * @param {Object<string, string>} [options.env] - Additional environment variables
+ * @returns {Object} Session object with id, pty, buffer, and metadata
+ * @throws {Error} If maximum session limit is reached or validation fails
  */
 function createSession(command, args, options) {
   if (sessions.size >= MAX_SESSIONS) {
@@ -201,8 +270,8 @@ function createSession(command, args, options) {
   const cwd = sanitizeCwd(options.cwd);
 
   // Validate cols/rows
-  const cols = Math.min(Math.max(parseInt(options.cols) || DEFAULT_COLS, 1), 500);
-  const rows = Math.min(Math.max(parseInt(options.rows) || DEFAULT_ROWS, 1), 200);
+  const cols = Math.min(Math.max(parseInt(options.cols) || DEFAULT_COLS, 1), MAX_COLS);
+  const rows = Math.min(Math.max(parseInt(options.rows) || DEFAULT_ROWS, 1), MAX_ROWS);
 
   const ptyProcess = pty.spawn(shell, shellArgs, {
     name: 'xterm-256color',
@@ -249,7 +318,12 @@ function createSession(command, args, options) {
 }
 
 /**
- * Get a session by ID
+ * Retrieve an active session by its ID.
+ * Validates the session ID format (32-character hex string).
+ *
+ * @param {string} sessionId - The session ID to look up
+ * @returns {Object} The session object
+ * @throws {Error} If session ID format is invalid or session not found
  */
 function getSession(sessionId) {
   if (typeof sessionId !== 'string' || sessionId.length !== 32) {
@@ -257,13 +331,14 @@ function getSession(sessionId) {
   }
   const session = sessions.get(sessionId);
   if (!session) {
-    throw new Error(`Session not found: ${sessionId}`);
+    throw new Error('Session not found or has expired');
   }
   return session;
 }
 
 /**
- * Clean up timed-out sessions
+ * Clean up sessions that have been idle longer than SESSION_TIMEOUT_MS.
+ * Runs periodically to prevent resource exhaustion from abandoned sessions.
  */
 function cleanupTimedOutSessions() {
   const now = Date.now();
@@ -276,7 +351,8 @@ function cleanupTimedOutSessions() {
           session.pty.kill();
         }
       } catch (e) {
-        // Ignore kill errors
+        // Log but continue cleanup - session may already be dead
+        console.error(`Cleanup: failed to kill session ${id.slice(0, 8)}...: ${e.message}`);
       }
       sessionsToDelete.push(id);
     }
@@ -286,10 +362,14 @@ function cleanupTimedOutSessions() {
   for (const id of sessionsToDelete) {
     sessions.delete(id);
   }
+
+  if (sessionsToDelete.length > 0) {
+    console.error(`Cleaned up ${sessionsToDelete.length} timed-out session(s)`);
+  }
 }
 
 // Run cleanup every 5 minutes
-const cleanupInterval = setInterval(cleanupTimedOutSessions, 5 * 60 * 1000);
+const cleanupInterval = setInterval(cleanupTimedOutSessions, CLEANUP_INTERVAL_MS);
 
 // Tool definitions
 const tools = [
@@ -314,11 +394,11 @@ const tools = [
         },
         cols: {
           type: 'number',
-          description: `Terminal columns (default: ${DEFAULT_COLS}, max: 500)`
+          description: `Terminal columns (default: ${DEFAULT_COLS}, max: ${MAX_COLS})`
         },
         rows: {
           type: 'number',
-          description: `Terminal rows (default: ${DEFAULT_ROWS}, max: 200)`
+          description: `Terminal rows (default: ${DEFAULT_ROWS}, max: ${MAX_ROWS})`
         },
         env: {
           type: 'object',
@@ -357,7 +437,7 @@ const tools = [
         },
         timeout_ms: {
           type: 'number',
-          description: 'Wait for output up to this many ms (default: 100, max: 5000)'
+          description: `Wait for output up to this many ms (default: ${DEFAULT_READ_TIMEOUT_MS}, max: ${MAX_READ_TIMEOUT_MS})`
         },
         clear_buffer: {
           type: 'boolean',
@@ -379,11 +459,11 @@ const tools = [
         },
         cols: {
           type: 'number',
-          description: 'New column count (max: 500)'
+          description: `New column count (max: ${MAX_COLS})`
         },
         rows: {
           type: 'number',
-          description: 'New row count (max: 200)'
+          description: `New row count (max: ${MAX_ROWS})`
         }
       },
       required: ['session_id', 'cols', 'rows']
@@ -401,7 +481,7 @@ const tools = [
         },
         signal: {
           type: 'string',
-          description: 'Signal to send: SIGHUP, SIGTERM, SIGKILL (default: SIGHUP)'
+          description: 'Signal to send: SIGHUP, SIGTERM, SIGKILL, SIGINT, SIGQUIT (default: SIGHUP)'
         }
       },
       required: ['session_id']
@@ -461,7 +541,7 @@ const toolHandlers = {
 
   pty_read: async (args) => {
     const session = getSession(args.session_id);
-    const timeoutMs = Math.min(Math.max(parseInt(args.timeout_ms) || 100, 0), 5000);
+    const timeoutMs = Math.min(Math.max(parseInt(args.timeout_ms) || DEFAULT_READ_TIMEOUT_MS, 0), MAX_READ_TIMEOUT_MS);
     const clearBuffer = args.clear_buffer !== false;
 
     // Wait for output if buffer is empty and session is still running
@@ -490,8 +570,8 @@ const toolHandlers = {
     }
 
     // Validate and clamp cols/rows
-    const cols = Math.min(Math.max(parseInt(args.cols) || DEFAULT_COLS, 1), 500);
-    const rows = Math.min(Math.max(parseInt(args.rows) || DEFAULT_ROWS, 1), 200);
+    const cols = Math.min(Math.max(parseInt(args.cols) || DEFAULT_COLS, 1), MAX_COLS);
+    const rows = Math.min(Math.max(parseInt(args.rows) || DEFAULT_ROWS, 1), MAX_ROWS);
 
     session.pty.resize(cols, rows);
     session.cols = cols;
@@ -505,7 +585,7 @@ const toolHandlers = {
 
     if (!session.exited) {
       // Validate signal
-      const allowedSignals = ['SIGHUP', 'SIGTERM', 'SIGKILL', 'SIGINT'];
+      const allowedSignals = ['SIGHUP', 'SIGTERM', 'SIGKILL', 'SIGINT', 'SIGQUIT'];
       const signal = allowedSignals.includes(args.signal) ? args.signal : 'SIGHUP';
       session.pty.kill(signal);
 
@@ -592,34 +672,37 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
-// Cleanup on exit
-process.on('SIGINT', () => {
+/**
+ * Gracefully shutdown the server, cleaning up all active sessions.
+ * @param {string} signal - The signal that triggered the shutdown
+ */
+function gracefulShutdown(signal) {
+  console.error(`Received ${signal}, shutting down gracefully...`);
   clearInterval(cleanupInterval);
-  for (const [, session] of sessions) {
-    try {
-      if (!session.exited) {
-        session.pty.kill();
-      }
-    } catch (e) {
-      // Ignore
-    }
-  }
-  process.exit(0);
-});
 
-process.on('SIGTERM', () => {
-  clearInterval(cleanupInterval);
-  for (const [, session] of sessions) {
+  let cleanupErrors = 0;
+  for (const [id, session] of sessions) {
     try {
       if (!session.exited) {
         session.pty.kill();
       }
     } catch (e) {
-      // Ignore
+      cleanupErrors++;
+      console.error(`Failed to kill session ${id.slice(0, 8)}...: ${e.message}`);
     }
   }
+
+  if (cleanupErrors > 0) {
+    console.error(`Encountered ${cleanupErrors} error(s) during cleanup`);
+  }
+
+  console.error('Shutdown complete');
   process.exit(0);
-});
+}
+
+// Cleanup on exit
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 // Start server
 async function main() {
